@@ -180,26 +180,61 @@ std::vector<HWI::CommandInterface> RobotiqHandeHardwareInterface::export_command
 
 HWI::CallbackReturn RobotiqHandeHardwareInterface::on_activate(
     const rlccp_lc::State& /*previous_state*/) {
-    try {
-        gripper_driver_.deactivate();
-        gripper_driver_.activate();
+    // The first Modbus write of activation (deactivate()->reset()) intermittently
+    // fails in ~9ms with "Failed to write registers" after a tool change — a
+    // transient garbled/rejected frame on the freshly-recycled RS-485 bus, not a
+    // timeout. A single un-retried failure here used to throw and abort
+    // ros2_control_node. Retry with a connection reset between attempts, exactly
+    // like on_configure already does — the bus ACKs in ~5ms once it's clean.
+    // This mirrors on_configure's proven RECONNECT_MAX_ITER loop; the ePick
+    // driver survives the same bus fault the same way (its read loop retries).
+    for(int iter = 0; iter < RECONNECT_MAX_ITER; iter++) {
+        try {
+            gripper_driver_.deactivate();
+            gripper_driver_.activate();
 
-        if(!th_comm_enabled_) {
-            th_comm_enabled_.store(true, std::memory_order_relaxed);
-            th_comm_.emplace(&RobotiqHandeHardwareInterface::gripper_communication, this);
+            if(!th_comm_enabled_) {
+                th_comm_enabled_.store(true, std::memory_order_relaxed);
+                th_comm_.emplace(&RobotiqHandeHardwareInterface::gripper_communication, this);
+            }
+
+            RCLCPP_INFO(
+                get_logger(), "%sHand-E successfully activated%s", color::BGREEN, color::RESET);
+            return HWI::CallbackReturn::SUCCESS;
+        } catch(const std::exception& e) {
+            RCLCPP_WARN(
+                get_logger(),
+                "%sHand-E activation attempt %d/%d failed: %s%s",
+                color::BYELLOW,
+                iter + 1,
+                RECONNECT_MAX_ITER,
+                e.what(),
+                color::RESET);
+            // Reset the Modbus connection so a desynced/garbled frame is cleared
+            // before the next attempt (cleanup + configure, as in on_configure).
+            try {
+                gripper_driver_.cleanup();
+                wait_100ms();
+                gripper_driver_.configure();
+            } catch(const std::exception& e2) {
+                RCLCPP_WARN(
+                    get_logger(),
+                    "%sHand-E reconnect between activation retries failed: %s%s",
+                    color::BYELLOW,
+                    e2.what(),
+                    color::RESET);
+                wait_100ms();
+            }
         }
-    } catch(const std::exception& e) {
-        RCLCPP_ERROR(
-            get_logger(),
-            "%sException during Hand-E activation: %s%s",
-            color::BRED,
-            e.what(),
-            color::RESET);
-        return HWI::CallbackReturn::ERROR;
     }
 
-    RCLCPP_INFO(get_logger(), "%sHand-E successfully activated%s", color::BGREEN, color::RESET);
-    return HWI::CallbackReturn::SUCCESS;
+    RCLCPP_ERROR(
+        get_logger(),
+        "%sException during Hand-E activation: exhausted %d retries%s",
+        color::BRED,
+        RECONNECT_MAX_ITER,
+        color::RESET);
+    return HWI::CallbackReturn::ERROR;
 }
 
 void RobotiqHandeHardwareInterface::gripper_communication() {
