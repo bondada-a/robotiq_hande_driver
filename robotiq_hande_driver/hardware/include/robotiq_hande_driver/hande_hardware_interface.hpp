@@ -55,6 +55,7 @@ class RobotiqHandeHardwareInterface : public HWI::SystemInterface {
     rclcpp::Clock::SharedPtr clock_;
 
     std::chrono::milliseconds th_sleep_rate_;
+    std::chrono::milliseconds activation_timeout_;
     std::atomic<bool> th_comm_enabled_;
     std::optional<std::thread> th_comm_;
 

@@ -6,9 +6,17 @@
 namespace robotiq_hande_driver {
 
 static constexpr auto RECONNECT_MAX_ITER = 10;
+// A freshly powered Hand-E needs ~5 s after tool power-on before it answers Modbus.
+static constexpr auto DEFAULT_ACTIVATION_TIMEOUT = std::chrono::milliseconds(10000);
 
 inline void wait_100ms() {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
+}
+
+inline auto elapsed_ms(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now() - start)
+        .count();
 }
 
 RobotiqHandeHardwareInterface::RobotiqHandeHardwareInterface() {}
@@ -34,6 +42,12 @@ HWI::CallbackReturn RobotiqHandeHardwareInterface::on_init(
 
     auto frequency_hz = std::stoi(info_.hardware_parameters["frequency_hz"]);
     th_sleep_rate_ = std::chrono::milliseconds(1000 / frequency_hz);
+
+    // Optional: older descriptions do not set it.
+    const auto timeout_param = info_.hardware_parameters.find("activation_timeout_ms");
+    activation_timeout_ = timeout_param != info_.hardware_parameters.end()
+                              ? std::chrono::milliseconds(std::stoi(timeout_param->second))
+                              : DEFAULT_ACTIVATION_TIMEOUT;
 
     bool manage_virutal_serial = str_to_lower(info_.hardware_parameters["create_socat_tty"])
                                  == "true";
@@ -180,15 +194,14 @@ std::vector<HWI::CommandInterface> RobotiqHandeHardwareInterface::export_command
 
 HWI::CallbackReturn RobotiqHandeHardwareInterface::on_activate(
     const rlccp_lc::State& /*previous_state*/) {
-    // The first Modbus write of activation (deactivate()->reset()) intermittently
-    // fails in ~9ms with "Failed to write registers" after a tool change — a
-    // transient garbled/rejected frame on the freshly-recycled RS-485 bus, not a
-    // timeout. A single un-retried failure here used to throw and abort
-    // ros2_control_node. Retry with a connection reset between attempts, exactly
-    // like on_configure already does — the bus ACKs in ~5ms once it's clean.
-    // This mirrors on_configure's proven RECONNECT_MAX_ITER loop; the ePick
-    // driver survives the same bus fault the same way (its read loop retries).
-    for(int iter = 0; iter < RECONNECT_MAX_ITER; iter++) {
+    // After a tool change the Hand-E is still booting when activation starts:
+    // writes first fail fast (garbled frame, ~8 ms), then time out (no answer,
+    // ~500 ms), then succeed ~5 s after tool power-on. A single failure here
+    // aborts ros2_control_node, so retry with a connection reset until the
+    // deadline. Bounded by time, not attempts, because a failure costs 8-600 ms.
+    const auto start = std::chrono::steady_clock::now();
+    const auto deadline = start + activation_timeout_;
+    for(int attempt = 1;; attempt++) {
         try {
             gripper_driver_.deactivate();
             gripper_driver_.activate();
@@ -199,17 +212,24 @@ HWI::CallbackReturn RobotiqHandeHardwareInterface::on_activate(
             }
 
             RCLCPP_INFO(
-                get_logger(), "%sHand-E successfully activated%s", color::BGREEN, color::RESET);
+                get_logger(),
+                "%sHand-E successfully activated (attempt %d, %lld ms)%s",
+                color::BGREEN,
+                attempt,
+                static_cast<long long>(elapsed_ms(start)),
+                color::RESET);
             return HWI::CallbackReturn::SUCCESS;
         } catch(const std::exception& e) {
             RCLCPP_WARN(
                 get_logger(),
-                "%sHand-E activation attempt %d/%d failed: %s%s",
+                "%sHand-E activation attempt %d failed after %lld/%lld ms: %s%s",
                 color::BYELLOW,
-                iter + 1,
-                RECONNECT_MAX_ITER,
+                attempt,
+                static_cast<long long>(elapsed_ms(start)),
+                static_cast<long long>(activation_timeout_.count()),
                 e.what(),
                 color::RESET);
+            if(std::chrono::steady_clock::now() >= deadline) break;
             // Reset the Modbus connection so a desynced/garbled frame is cleared
             // before the next attempt (cleanup + configure, as in on_configure).
             try {
@@ -230,9 +250,9 @@ HWI::CallbackReturn RobotiqHandeHardwareInterface::on_activate(
 
     RCLCPP_ERROR(
         get_logger(),
-        "%sException during Hand-E activation: exhausted %d retries%s",
+        "%sException during Hand-E activation: no answer within %lld ms%s",
         color::BRED,
-        RECONNECT_MAX_ITER,
+        static_cast<long long>(activation_timeout_.count()),
         color::RESET);
     return HWI::CallbackReturn::ERROR;
 }
