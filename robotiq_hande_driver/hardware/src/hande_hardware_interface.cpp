@@ -246,10 +246,14 @@ void RobotiqHandeHardwareInterface::gripper_communication() {
                 read_position_ = gripper_driver_.get_position();
             }
 
+            double position;
+            double force;
             {
                 std::lock_guard<std::mutex> lock(mtx_write_);
-                gripper_driver_.set_position(write_position_, write_force_);
+                position = write_position_;
+                force = write_force_;
             }
+            gripper_driver_.set_position(position, force);
             gripper_driver_.write();
 
         } catch(const std::exception& e) {
